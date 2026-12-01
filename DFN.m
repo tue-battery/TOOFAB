@@ -16,10 +16,9 @@
 %      current as output. The latter form is especially useful when the
 %      battery is desired to be controlled in closed-loop. Example 
 %      functions for input_current are provided with the toolbox.
-%    - final_time specifies the simulation time in seconds
+%    - final_time: Simulation time in seconds.
 %    - init_cond: Specifies the initial condition, which can be either an 
 %      initial state-of-charge, as a value between 0 and 1, an initial
-%      out.e
 %      voltage, or a MATLAB struct where the initial condition for 
 %      a non-steady-state c_s, c_e, and T can be specified. Further 
 %      details on how init_cond can be specified can be found in 
@@ -31,7 +30,7 @@
 %      contained in the DFN function. 
 % 
 % Outputs:
-%    - Contains all the output variables, such as the output voltage, the 
+%    - out: Struct containing all the output variables, such as the output voltage, the 
 %      concentrations and the potentials.
 %
 % This file is a part of the TOOlbox for FAst Battery simulation (TOOFAB)
@@ -73,7 +72,7 @@ elseif isscalar(input)
 else
     error('input not specified correctly, please check the documentation for the proper specification of input')
 end
-% warning('on')
+% Suppress warnings about (nearly) singular matrices in the linear solves
 warning('off','MATLAB:nearlySingularMatrix');
 warning('off','MATLAB:illConditionedMatrix');
 
@@ -90,13 +89,16 @@ par_or.cs_max_neg = p.cs_max_neg; par_or.cs_max_pos = p.cs_max_pos;
 m.dummy = 0; 
 m = fcn_system_matrices(ones(p.nn,1),p,m,p.T_amb);
 
+% Initial states. Variables suffixed with _prev/_prevt hold the states at the
+% previous time step (k-1).
 [cs_prevt, ce_prevt, phis_prev,T_prevt,Cl_prevt,Rf] = init(p,m,init_cond);
-%If a temperature profile is provided as the third column of the input, the
-%initial temperature is taken from it (with or without thermal dynamics),
-%unless a struct init_cond specifies the initial states, including T.
+% If a temperature profile is provided as the third column of the input, the
+% initial temperature is taken from it (with or without thermal dynamics),
+% unless a struct init_cond specifies the initial states, including T.
 if exist('F_temperature','var')==1 && not(isstruct(init_cond))
     T_prevt = F_temperature(0);
 end
+% Preallocate the output arrays (capped at max_prealloc_size columns)
 max_prealloc_size = 2e8;
 phis = zeros(p.nnp,min(max_prealloc_size,round(time_max/p.dt)));
 phie = zeros(p.nx,min(max_prealloc_size,round(time_max/p.dt)));
@@ -123,7 +125,7 @@ j1 = zeros(p.nnp,min(max_prealloc_size,round(time_max/p.dt)));
 j_ox = zeros(p.nnp,min(max_prealloc_size,round(time_max/p.dt)));
 epse_neg_temp = zeros(p.nnp,min(max_prealloc_size,round(time_max/p.dt)));
 epse_neg_temp(:,1) = p.epse_neg;
-epss_pos_temp = zeros(p.nn,min(max_prealloc_size,round(time_max/p.dt))); % zeros(1,round(time_max/p.dt));  %
+epss_pos_temp = zeros(p.nn,min(max_prealloc_size,round(time_max/p.dt)));
 epss_pos_temp(:,1) = p.epss_pos;
 
 scount=1;
@@ -137,7 +139,6 @@ if soc <0 || soc>1+1e-3
     warning('Initial SOC = %d not in the range of [0,1]',soc)
 end
 p.k0 = p.k0f(T_prevt);
-%- prev indicates the condition of the state at k-1
 
 V(1) = phis_prev(end)-phis_prev(1);
 T(1) = T_prevt; 
@@ -150,16 +151,16 @@ Closs_ox(1) = 0;
 Closs_SEI(1) = 0;
 Closs_LPL(1) = 0;
 
-%Measure simulation time for benchmark purposes
+% Announce the start of the simulation
 if p.verbose>0
     dispstat('Starting simulation...','keepthis','timestamp')
 end
 
 mem.dummy = 0;
 
-% ~~~~~~~~~~~ Memory Variables ~~~~~~~~~~~ %
-mem.CycleNo = 1; % Initialize The Cycle NUmber for CC-CV Charging NOTE: <-- This is for Multi Cycle Discharging
-mem.TotCycle = p.TotCycle; % Set the total number of cycles for CC-CV Charging
+% Memory variables (passed to, and returned by, a user-supplied input function)
+mem.CycleNo = 1;  % Current cycle number (used for multi-cycle CC-CV charging)
+mem.TotCycle = p.TotCycle;  % Total number of cycles for CC-CV charging
 mem.Closs(1) = 0;
 mem.Cbat_aged(1) = 0;
 mem.CycleTimeStamp(1) = 0;
@@ -179,7 +180,7 @@ ic = 0;
 kl = 1;
 kl2 = 0;
 while not(end_simulation)
-    %- Inner loop --------------------------------------------------------%
+    % Time-stepping loop: one iteration per attempted time step
     tic()
     dt_prev = p.dt;
     if input_mode==2
@@ -202,17 +203,21 @@ while not(end_simulation)
         end
     end
     
-    if max_iterations %if max iterations were exceeded in the Newton's algorithm at the previous time step
-        p.dt = dt_next; %decrease the time step
-%     elseif not(max_iterations) && not(dt_or==p.dt) && kl2==0 
+    % Time step selection
+    if max_iterations
+        % Newton's method did not converge at the previous attempt: use the reduced time step
+        p.dt = dt_next;
     else
-        p.dt = dt_or-mod(t_vec(t),dt_or); %if max iterations were not exceeded in the Newton's algorithm at the previous step (i.e., algorithm converged), choose time step as the originally chosen time step
+        % Otherwise use the nominal time step (shortened if needed to land on a multiple of dt_or)
+        p.dt = dt_or-mod(t_vec(t),dt_or);
         if p.dt == 0
             p.dt = dt_or;
         end
     end
     
-    if p.dt<1e-60 %if the time step is very small it means that the Newton's algorithm could not converge even after choosing a very small time step. 
+    % A vanishing time step means Newton's method did not converge, even with a very
+    % small time step.
+    if p.dt<1e-60
         warning('Algorithm did not converge at time %d after lowering the sampling time. Most likely, the model is being pushed into an infeasible region (Either cs>1 or ce<0). Try changing the input or parameters. Stopping simulation',t_vec(end))
         end_simulation =1;
     end
@@ -224,7 +229,7 @@ while not(end_simulation)
         i_app(t+1) = F_current(t_vec(t+1));
     end
 
-    %Temperature used in the solve of this step (T_step):
+    % Temperature used in the solve of this step (T_step):
     % - thermal dynamics: the temperature at the end of the previous step
     % - temperature profile (third column of input): profile value at t+1
     % - temperature set by the input function (mem.T_amb): that value
@@ -238,7 +243,7 @@ while not(end_simulation)
     else
         T_step = p.T_amb;
     end
-    %Temperature dependent kinetic parameters follow T_step in all modes
+    % Temperature-dependent kinetic parameters follow T_step in all modes
     p.k0 = p.k0f(T_step);
     if p.ageing
         p.i0sei = p.i0seif(T_step);
@@ -250,13 +255,14 @@ while not(end_simulation)
 
     m = fcn_system_matrices2(p,m,cs_prevt,ce_prevt,T_step);
     
-    % Solve set of AEs using Newton's method at time t
+    % Solve the set of algebraic equations (AEs) with Newton's method at time step t
     for k=1:p.iter_max
-        % Obtain function matrix and Jacobian       
+        % Evaluate the residual F_phis and the model states at the current iterate
         [F_phis,cs(:,t+1),ce(:,t+1),phie(:,t+1),jn(:,t+1),jsei(:,t+1),jlpl(:,t+1),i0(:,t+1),eta(:,t+1),eta2(:,t+1),eta_ox(:,t+1),j_ox(:,t+1),U(:,t+1),p,m,Fac(:,t+1),CeRat(:,t+1),j1_curr] = fcn_F(phis_prev,ce_prevt,cs_prevt,FacT(:,t),T_step,i_app(t+1),p,m);
         conv_check = norm(F_phis,2); 
         num_iter = num_iter+1; 
-       % If algorithm doesn't converge, then display a warning
+        % Iteration limit reached: flag non-convergence so that the step is retried with a
+        % smaller time step
         if k==p.iter_max
             if not(max_iterations)
                 ic = 0; 
@@ -268,7 +274,7 @@ while not(end_simulation)
             end_simulation = 0;
             break
         end
-        % If criterium for convergence is met, then break loop
+        % Converged (or simulation ending): leave the Newton loop
         if(conv_check<p.tol ||end_simulation==1)
             max_iterations = 0;
             kl = 1;
@@ -295,7 +301,7 @@ while not(end_simulation)
     end
     
     if p.ageing   
-        %SEI Formation
+        % Side reactions: SEI formation and lithium plating
  
         Closs_SEI(t+1) = Closs_SEI(t) + p.F*p.dt*p.dx_n*p.A_surf*(sum(abs(jsei(1:p.nn,t+1).*p.a_s(1:p.nn))));
         Closs_LPL(t+1) = Closs_LPL(t) - p.F*p.dt*p.dx_n*p.A_surf*(sum(jlpl(1:p.nn,t+1).*abs(p.a_s(1:p.nn))));
@@ -306,18 +312,19 @@ while not(end_simulation)
         epse_neg_temp(:,t+1) = epse_neg_temp(:,t);
         epse_neg_temp(idx_eps_pos,t+1) = epse_neg_temp(idx_eps_pos,t) + p.dt*p.B2_s.*jsei(idx_eps_pos,t+1)+ p.dt*p.B2_l.*jlpl(idx_eps_pos,t+1);
         
-        %Cathode Oxidation
-        % BO = -0.001;
+        % Cathode oxidation
         epss_pos_temp(:,t+1) = epss_pos_temp(:,t) + p.dt*p.BO*j_ox(p.nn+1:end,t+1);
         Closs_ox(t+1) = Closs_ox(t) + p.F*p.dt*p.dx_p*p.A_surf*(sum(abs(j_ox(1+p.nn:end,t+1).*p.a_s(1+p.nn:end))));
         Cl(t+1) = Closs_SEI(t+1)+ Closs_LPL(t+1) +Closs_ox(t+1);
     else
-        %FacT is read at every step, so it must also grow without ageing (the
-        %number of steps can exceed round(time_max/dt), e.g., if dt does not
-        %divide the final time).
+        % FacT is read at every step, so it must also be propagated without ageing
+        % (the number of steps can exceed round(time_max/dt), e.g., if dt does not
+        % divide the final time).
         FacT(:,t+1) = FacT(:,t);
     end
 
+    % Every 500 steps: update the stoichiometry windows, capacity and electrode
+    % properties to the aged state
     if mod(t,500)==0 && p.ageing==1
         [Cbat_new,sbat] = fcn_Q(Cl(t+1),se_init,1,p); 
         p.s0_neg = sbat(3); p.s100_neg = sbat(1);
@@ -354,6 +361,7 @@ while not(end_simulation)
         T(t+1) = T_step;
     end
     solution_time = solution_time+toc();
+    % Termination conditions
     if (any(stoich>=1-1e-6) || any(stoich<=1e-6)) && not(max_iterations)
         end_simulation =1;
         warning('cs exceeeding either cs_max or is lower than 0. Stopping the simulation.')
@@ -365,9 +373,10 @@ while not(end_simulation)
         warning('ce is lower than 0. Stopping the simulation.')
     end
     if (V(t+1) <p.Vmin || V(t+1) >p.Vmax) && not(max_iterations)
-%         warning('Voltage exceeded specified bounds. Stopping the simulation.')
+        % Voltage limits reached: stop the simulation without a warning
         end_simulation=1;
     end
+    % Stop after repeated unsuccessful attempts to reduce the time step
     if kl>4 
         end_simulation = 1;
     end
@@ -383,14 +392,19 @@ while not(end_simulation)
         break
     end
     
+    % Prepare the next step: retry with a smaller time step if Newton did not converge,
+    % otherwise accept the step
     if max_iterations
         dt_next = 0.5*p.dt; 
+        % After repeated failures, reduce the time step drastically
         if ic>3
             dt_next = 1e-11*p.dt;
         end
+        % Restart from the last accepted solution
         phis_prev = phis(:,t);
         kl = kl+1;
     else
+        % Accept the step: store the states for the next step
         cs_prevt = cs(:,t+1); 
         ce_prevt = ce(:,t+1); 
         T_prevt = T(t+1); 
@@ -409,7 +423,6 @@ if warning_set==0
     dispstat(sprintf('Finished the simulation in %2.2f s \n',out.sim_time),'keepthis','timestamp');
     end
 else
-%     dispstat(sprintf('Finished the simulation in %2.2f s with warning %d \n',out.sim_time,warning_set),'keepthis','timestamp');
 end
 if warning_set ==1
     n_t = t+1;
@@ -417,9 +430,7 @@ else
     n_t = t+1; 
 end
 p.L = p.delta_neg+p.delta_sep+p.delta_pos; 
-% Store states
-% out.x = [p.dx_n/2*(1:2:(p.nn*2-1)) p.delta_neg+[p.dx_s/2*(1:2:(p.ns*2-1))]...
-%         p.delta_neg+p.delta_sep+p.dx_p/2*(1:2:(p.np*2-1))]'/p.L; 
+% If the simulation stalled, remove the last 5 non-progressing steps
 if early_term_PE
     for i = 1:5
         t_vec(n_t-i) = [];
@@ -437,9 +448,11 @@ if early_term_PE
     end
     n_t = t_vec(end)+1;
 end
+% Store the outputs (column 1, the initial state, is excluded)
 out.t = t_vec(2:n_t); 
 out.cs = cs(:,2:n_t);
 out.ce = ce(:,2:n_t); 
+% NaN rows mark the separator, where solid-phase quantities are undefined
 out.phis = [phis(1:p.nn,2:n_t); NaN(p.ns,n_t-1); phis(p.nn+1:end,2:n_t)]; 
 out.phie = phie(:,2:n_t); 
 if p.set_simp(6)
@@ -461,7 +474,6 @@ out.mem = mem;
 
 
 if p.ageing
-    % [out.ageing.Cbat_aged,sbat] = fcn_Q(Cl(n_t),se_init,1,p); 
     out.ageing.Cl_ox=Closs_ox(2:n_t);
     out.ageing.Closs_SEI=Closs_SEI(2:n_t);
     out.ageing.Closs_LPL=Closs_LPL(2:n_t);
@@ -498,6 +510,8 @@ end
 %-- Functions for the DFN model ------------------------------------------%
 %-------------------------------------------------------------------------%
 function soc = compute_soc(cs,p)
+% Compute the state of charge from the volume-averaged solid-phase concentration in
+% the negative electrode (trapezoidal integration over the particle radius).
 ri = 1:p.nrn; 
 
 if p.set_simp(6)==1
@@ -519,7 +533,7 @@ end
 
 function [ F_phis,cs,ce,phie,jn,jsei,jlpl,i0,eta,eta2,eta_ox,j_ox,U,p,m,Fac,CeRat,j1] = fcn_F(phis,ce_prevt,cs_prevt,FacLPL,T,i_app,p,m)
 %-------------------------------------------------------------------------%
-%- Compute F_phis and J_phis ---------------------------------------------%
+%- Compute the residual F_phis and the states that depend on phis. -------%
 %-------------------------------------------------------------------------% 
 jn = -m.Bphis_inv*(m.Aphis*phis+m.Cphis*i_app);
 ce =  m.Gamma_ce*i_app+m.Phi_ce*phis+m.Theta_ce; 
@@ -527,9 +541,10 @@ phie = m.Gamma_phie*i_app+m.Phi_phie*phis+m.Pi_phie*log(ce);
 phie_bar = m.Aphie_bar*phie; 
 
 if p.ageing
-    %The definition of your eta2 implementation depends on where you assume
-    %ageing takes place. Our assumption is based on the outcomes of [le
-    %Roux et. al. JPS 2026]
+    % The definition of eta2 depends on where the ageing side reactions are
+    % assumed to take place. Our assumption is based on the outcomes of
+    % [le Roux et al., JPS 2026]. An alternative definition that includes the
+    % film resistance:
     % eta2 = phis-phie_bar-p.Rf.*p.F.*jn;
     eta2 = phis-phie_bar;
     if p.ageingMech.SEI && p.ageingMech.LimitedSEI
@@ -647,13 +662,10 @@ end
 
 function [J_phis,p] = fcn_J(cs,ce,FacLPL,CeRat,jn,j1,i0,eta,eta2,eta_ox,T,p,m)
 %-------------------------------------------------------------------------%
-%- Compute F_phis and J_phis ---------------------------------------------%
+%- Compute the Jacobian J_phis of F_phis with respect to phis. -----------%
 %-------------------------------------------------------------------------% 
-%- For the sake of notation, cs_bar, ce_bar, phis, phie_bar are ----------%
-%- redefined to x1,x2,x3,x4, respectively, as well as their related ------%
-%- variables. ------------------------------------------------------------%
 
-%- Exchange current density, Eq. (7) in Xia et al. (2017)
+% Exchange current density and its derivatives, Eq. (7) in Xia et al. (2017)
 
 cs_bar = m.Acs_bar*cs; 
 ce_bar = m.Ace_bar*ce; 
@@ -664,12 +676,11 @@ djndphis = -m.Bphis_inv*m.Aphis;
 dphiedphis = m.Phi_phie_bar+m.Pi_phie_bar*diag(1./ce)*m.Phi_ce;  
 
 if p.ageing
-    %The definition of your eta2 implementation depends on where you assume
-    %ageing takes place. Our assumption is based on the outcomes of [le
-    %Roux et. al. JPS 2026]
+    % As in fcn_F, eta2 excludes the film resistance. An alternative definition that
+    % includes it:
     % deta2dphis = eye(p.nnp)-dphiedphis-diag(p.F*p.Rf)*djndphis;
     deta2dphis = eye(p.nnp)-dphiedphis;
-    % SEI Formation
+    % SEI formation
     
     if p.ageingMech.LimitedSEI
         djseidphis = diag(exp(-p.Rf.*p.lamda_sei).*p.i0sei).*(p.ac_sei/(p.R*T).*(exp(-p.ac_sei*p.F/(p.R*T)*eta2)))*deta2dphis;
@@ -678,7 +689,7 @@ if p.ageing
     end
     djseidphis(p.nn+1:end,:) = zeros(p.np,p.nnp); 
     
-    % Lithium Plating
+    % Lithium plating
     lpl_exp1 = exp((1-p.ac_lpl)*p.F*eta/(p.R*T)); 
     lpl_exp2 = exp(-p.ac_lpl*p.F*eta/(p.R*T)); 
     dexp1dphislpl = diag((FacLPL/1000)*p.i0lpl*(1-p.ac_lpl)/(p.R*T).*lpl_exp1)*deta2dphis; 
@@ -687,13 +698,13 @@ if p.ageing
 
     djlpldphis(p.nn+1:end,:) = zeros(p.np,p.nnp); 
 
-    %Cathode Oxidation
+    % Cathode oxidation
     deta_oxdphis = eye(p.nnp)-dphiedphis;
     dj_oxdphis = diag(p.i0ox*p.aa_ox/(p.R*T)*exp(p.aa_ox*p.F/(p.R*T)*eta_ox))*deta_oxdphis;
    
     dj_oxdphis(1:p.nn,:) = zeros(p.nn,p.nnp);
     
-    %Total ageing effect
+    % Total derivative of j1 with respect to phis, including the side reactions
     dj1dphis = djndphis-djseidphis-djlpldphis-dj_oxdphis;
 else
     dj1dphis = djndphis; 
@@ -734,15 +745,18 @@ end
 end
 
 function [T] = fcn_T(jn, U,stoich,V,i_app,T_prevt, p)
+% Lumped thermal model: explicit Euler update of the cell temperature.
 qconvec = p.hc*(p.T_amb-T_prevt); 
 DeltaT = U-T_prevt*[p.dU_dT_neg(stoich(1:p.nn)); p.dU_dT_pos(stoich(p.nn+1:end))] ; 
-qchem = i_app*V-p.A_surf*p.F*ones(1,p.nnp)*(p.dx(p.elec_range).*p.a_s.*jn.*DeltaT);  %Resistive and reversible heat generation, only heat mixing due to nonuniform current distribution is accounted for
-T = T_prevt+p.dt/(p.Cp*p.m)*(qconvec+qchem); %energy balance: m*Cp*dT/dt = heat flow [W]
+% Resistive and reversible heat generation. Only the heat of mixing due to
+% non-uniform current distribution is accounted for.
+qchem = i_app*V-p.A_surf*p.F*ones(1,p.nnp)*(p.dx(p.elec_range).*p.a_s.*jn.*DeltaT);
+T = T_prevt+p.dt/(p.Cp*p.m)*(qconvec+qchem);  % Energy balance: m*Cp*dT/dt = heat flow [W]
 end
 
 function [ cs, ce, phis,T,Closs,Rf] = init(p,m,init_cond)
 %-------------------------------------------------------------------------%
-%- Initial conditions for the states cs, ce, phis, phie. -----------------%
+%- Initial conditions for the states cs, ce, phis, T, Closs and Rf. ------%
 %-------------------------------------------------------------------------%
 if isstruct(init_cond)
     if not(isfield(init_cond,'cs')) || not(isfield(init_cond,'ce'))
@@ -783,6 +797,8 @@ else
     cs0_pos = p.s0_pos*p.cs_max_pos;
     cs100_pos = p.s100_pos*p.cs_max_pos;
 
+    % init_cond(1) is either an initial SOC or, if larger than 2, an initial voltage [V],
+    % which is converted to an SOC through the EMF curve.
     if init_cond(1) >2
         x = linspace(0,1,10000); 
         EMF = p.U_pos((p.s100_pos-p.s0_pos)*x+p.s0_pos)-p.U_neg((p.s100_neg-p.s0_neg)*x+p.s0_neg); 
@@ -812,6 +828,8 @@ else
     phis = [p.U_neg(w); p.U_pos(z)]; 
 
     T = p.T_amb;
+    % With ageing, init_cond(2) specifies the initial capacity, from which the capacity
+    % loss and film resistance are derived.
     if length(init_cond)>1
         se_init = [p.s100_neg; p.s100_pos; p.s0_neg; p.s0_pos]; 
         Closs = fcn_Q_inv(init_cond(2),se_init,0,p);
@@ -826,6 +844,9 @@ end
 end
 
 function [Q, stoich_Q] = fcn_Q(Closs,stoich_Q_prev,indicator,p)
+% Solve for the electrode stoichiometry limits [s100_neg; s100_pos; s0_neg; s0_pos]
+% and the cell capacity Q for a given capacity loss Closs, using Newton's method.
+% With indicator = 0, large losses are approached in steps of 1000 C to aid convergence.
 x_prev = stoich_Q_prev; 
 gamma_neg = mean(p.epss_neg)*p.delta_neg*p.cs_max_neg*p.A_surf*p.F; 
 gamma_pos = mean(p.epss_pos)*p.delta_pos*p.cs_max_pos*p.A_surf*p.F;
@@ -848,7 +869,7 @@ while(1)
         p.U_pos(x_prev(2))-p.U_neg(x_prev(1))-p.OCV_max;...
         x_prev(3)*gamma_neg+x_prev(4)*gamma_pos-(Q0-Closs);...
         p.U_pos(x_prev(4))-p.U_neg(x_prev(3))-p.OCV_min]; 
-    J = [gamma_neg gamma_pos 0 0; -p.dU_neg(x_prev(1)) p.dU_pos(x_prev(2)) 0 0; ....
+    J = [gamma_neg gamma_pos 0 0; -p.dU_neg(x_prev(1)) p.dU_pos(x_prev(2)) 0 0; ...
         0 0 gamma_neg gamma_pos;0 0 -p.dU_neg(x_prev(3)) p.dU_pos(x_prev(4))]; 
     x = x_prev-(J\F);
     if norm(x-x_prev,2)<1e-10
@@ -866,6 +887,9 @@ Q = (stoich_Q(1)-stoich_Q(3))*p.epss_neg*p.delta_neg*p.A_surf*p.cs_max_neg*p.F;
 end
 
 function [Closs] = fcn_Q_inv(Q,stoich_Q_prev,indicator,p)
+% Inverse of fcn_Q: solve for the capacity loss Closs (and the stoichiometry limits)
+% for a given cell capacity Q, using Newton's method. With indicator = 0, the capacity
+% is approached in steps of 500 C to aid convergence.
 x_prev = [stoich_Q_prev; 0];  
 gamma_neg = mean(p.epss_neg)*p.delta_neg*p.cs_max_neg*p.A_surf*p.F; 
 gamma_pos = mean(p.epss_pos)*p.delta_pos*p.cs_max_pos*p.A_surf*p.F;
@@ -890,7 +914,7 @@ while(1)
         x_prev(3)*gamma_neg+x_prev(4)*gamma_pos-(Q0-x_prev(5));...
         p.U_pos(x_prev(4))-p.U_neg(x_prev(3))-p.OCV_min;...
         Q-(x_prev(1)-x_prev(3))*p.epss_neg*p.delta_neg*p.A_surf*p.cs_max_neg*p.F]; 
-    J = [gamma_neg gamma_pos 0 0 1; -p.dU_neg(x_prev(1)) p.dU_pos(x_prev(2)) 0 0 0; ....
+    J = [gamma_neg gamma_pos 0 0 1; -p.dU_neg(x_prev(1)) p.dU_pos(x_prev(2)) 0 0 0; ...
         0 0 gamma_neg gamma_pos 1;0 0 -p.dU_neg(x_prev(3)) p.dU_pos(x_prev(4)) 0;...
         -p.epss_neg*p.delta_neg*p.A_surf*p.cs_max_neg*p.F 0 p.epss_neg*p.delta_neg*p.A_surf*p.cs_max_neg*p.F 0 0]; 
     x = x_prev-(J\F);
@@ -909,9 +933,8 @@ end
 
 function [ m ] = fcn_system_matrices(stoichn, p,m,T )
 %-------------------------------------------------------------------------%
-%- This function defines the system matrices that do not change in the ---%
-%- Inner loop. The matrices that do change in the inner loop are placed --%
-%- in their respective functions. ----------------------------------------%
+%- Defines the system matrices that do not change in the time-stepping ---%
+%- loop. The matrices that do change are built in their own functions. ---%
 %-------------------------------------------------------------------------%
 if p.set_simp(6)
     m.Acs_hat = [-eye(p.nnp) zeros(p.nnp); -eye(p.nnp) eye(p.nnp)]; 
@@ -932,7 +955,9 @@ else
 end
 m.Acs_hat_n = p.dt*Acs_n-speye(p.nrn*p.nn);
 m.Acs_hat_inv_n = inv(m.Acs_hat_n);
-m.Dsn_T = NaN; %temperature at which the negative electrode Ds block was last built in Ds_matrices (NaN: not built yet)
+% Temperature at which the negative-electrode Ds block was last built in
+% Ds_matrices (NaN: not built yet)
+m.Dsn_T = NaN;
 
 Bcs_jn = -2*(p.dr_n+p.R_neg)/(p.dr_n*p.R_neg)*[zeros(p.nrn-1,1); 1];
 Bcs_jp = -2*(p.dr_p+p.R_pos)/(p.dr_p*p.R_pos)*[zeros(p.nrp-1,1); 1];
@@ -970,9 +995,9 @@ m.Aphie_bar = m.Ace_bar;
 
 m.Bphis_inv = inv(Bphis); 
 
-%Parameters with simplification 2 are static and are evaluated at T_amb,
-%independent of the temperature at which the matrices are (re)built.
-%Simplification 0 is re-evaluated at the current temperature in fcn_F.
+% Parameters with simplification 2 are static and are evaluated at T_amb,
+% independent of the temperature at which the matrices are (re)built.
+% Simplification 0 is re-evaluated at the current temperature in fcn_F.
 if p.set_simp(2)==2
     m = De_matrices(p.ce0,p.T_amb,p,m);
 elseif p.set_simp(2)==0
@@ -995,6 +1020,9 @@ end
 end
 
 function [ m ] = fcn_system_matrices2( p, m,cs_prevt, ce_prevt,T)
+%-------------------------------------------------------------------------%
+%- Updates the matrices that depend on the previous states and on --------%
+%- the temperature. Called at every time step. ---------------------------%
 %-------------------------------------------------------------------------%
 if p.set_simp(2)==1
     m = De_matrices(ce_prevt,T,p,m); 
@@ -1097,12 +1125,13 @@ function m = nu_matrices(ce,T,p,m)
     Dphie = fcn_Aw(p.nu(ce,T),ones(p.nx,1),p.dx,p);
     Dphie(end,end-1:end) = [0 0]; 
     m.Pi_phie= -m.Aphie_inv*Dphie; 
-%     p.Pi_phie = zeros(p.nx,p.nx); 
     m.Pi_phie_bar = m.Aphie_bar*m.Pi_phie; 
     
 end
 
 function [ Acs_j ] = fcn_Acs_j(nr )
+% Finite-difference matrix of the radial diffusion operator in a spherical particle
+% (nr nodes).
 temp1 = linspace(0,nr-2,nr-1)./linspace(1,nr-1,nr-1);
 temp2 = [2 linspace(2,nr-1,nr-2)./linspace(1,nr-2,nr-2)];
 
@@ -1111,12 +1140,14 @@ temp3(nr,nr-1) = 2;
 Acs_j = temp3;
 end
 function [ Aw] = fcn_Aw(alpha1, alpha0, dx,p)
+% Finite-volume matrix of a diffusion-type operator with zero-flux boundaries. The
+% face values of alpha1 follow p.fvm_method, and alpha0 scales each row.
 switch p.fvm_method
-    case 1 %Harmonic mean
+    case 1  % Harmonic mean
         alpha1_face= alpha1(2:end).*alpha1(1:end-1).*(dx(2:end)+dx(1:end-1))./(alpha1(2:end).*dx(1:end-1)+alpha1(1:end-1).*dx(2:end)); 
-    case 2 %Linear variation
+    case 2  % Linear variation
         alpha1_face = (alpha1(2:end).*dx(1:end-1)+alpha1(1:end-1).*dx(2:end))./(dx(2:end)+dx(1:end-1)); 
-    case 3 %Weighted Mean
+    case 3  % Weighted mean
         alpha1_face = (alpha1(2:end).*dx(2:end)+alpha1(1:end-1).*dx(1:end-1))./(dx(2:end)+dx(1:end-1)); 
 end
 
@@ -1129,7 +1160,8 @@ Aw = Aw0*Am;
 end
 function [ p ] = fcn_system_vectors( p,init_cond,auxpar)
 %-------------------------------------------------------------------------%
-%- This function converts the specified parameters into vectors. ---------%
+%- Converts the specified parameters into vectors, and computes the ------%
+%- derived grid and electrode quantities. --------------------------------%
 %-------------------------------------------------------------------------%
 p.nn = p.grid.nn; p.ns = p.grid.ns; p.np = p.grid.np; 
 p.nrn = p.grid.nrn; p.nrp = p.grid.nrp;
@@ -1147,11 +1179,10 @@ p.dr_n=p.R_neg/(p.nrn-1);
 p.dr_p=p.R_pos/(p.nrp-1);
 
 
-% k0_neg/k0_pos may be given as scalars or as functions of T. Always wrap
-% them as functions of T (a constant just becomes a function that ignores
-% its input), so p.k0f is unconditionally a function handle downstream -
-% the simulation loop can then unconditionally re-evaluate it at the
-% current temperature without needing to guard on whether p.k0f exists.
+% k0_neg/k0_pos may be given as scalars or as functions of T. Scalars are
+% wrapped as functions of T (ignoring their input), so that p.k0f is always a
+% function handle that the simulation loop can re-evaluate at the current
+% temperature.
 if not(isa(p.k0_neg,'function_handle')) p.k0_neg = @(T) p.k0_neg; end
 if not(isa(p.k0_pos,'function_handle')) p.k0_pos = @(T) p.k0_pos; end
 p.k0 = @(T) [p.k0_neg(T)*ones(p.nn,1); p.k0_pos(T)*ones(p.np,1)];
@@ -1168,13 +1199,13 @@ p.eps_e = [p.epse_neg*ones(p.nn,1); p.epse_sep*ones(p.ns,1); p.epse_pos*ones(p.n
 p.eps_s = [p.epss_neg*ones(p.nn,1); p.epss_pos*ones(p.np,1)];
 p.dx = [p.dx_n*ones(p.nn,1); p.dx_s*ones(p.ns,1); p.dx_p*ones(p.np,1)]; 
 p.brug = [p.p_neg*ones(p.nn,1); p.p_sep*ones(p.ns,1); p.p_pos*ones(p.np,1)]; 
-p.alpha_c = (1-p.alpha_a);                                                            %Charge transfer coefficient (cathodic) [-]
+p.alpha_c = (1-p.alpha_a);  % Charge transfer coefficient (cathodic) [-]
 
-p.sigma_eff_neg = p.sigma_neg.*p.epss_neg;                                    %Effective solid-phase conductivity at the neg. electrode [S/m]
-p.sigma_eff_pos = p.sigma_pos*p.epss_pos;                                    %Effective solid-phase conductivity at the pos. electrode [S/m]   
+p.sigma_eff_neg = p.sigma_neg.*p.epss_neg;  % Effective solid-phase conductivity at the neg. electrode [S/m]
+p.sigma_eff_pos = p.sigma_pos*p.epss_pos;  % Effective solid-phase conductivity at the pos. electrode [S/m]
 p.sigma_eff = [p.sigma_eff_neg*ones(p.nn,1); p.sigma_eff_pos*ones(p.np,1)];
-p.a_s_neg = 3*p.epss_neg/p.R_neg;                                              %Specific interfacial surface area at the neg. electrode [1/m]
-p.a_s_pos = 3*p.epss_pos/p.R_pos;                                              %Specific interfacial surface area at the pos. electrode [1/m]
+p.a_s_neg = 3*p.epss_neg/p.R_neg;  % Specific interfacial surface area at the neg. electrode [1/m]
+p.a_s_pos = 3*p.epss_pos/p.R_pos;  % Specific interfacial surface area at the pos. electrode [1/m]
 p.a_s = [p.a_s_neg*ones(p.nn,1); p.a_s_pos*ones(p.np,1)];
 
 parnames = {'kappa' 'dlnfdce' 'Ds_pos'}; 
@@ -1199,7 +1230,7 @@ if not(isa(p.De,'function_handle')) p.De = @(T) p.De; end
 if not(isa(p.i0sei,'function_handle')) p.i0sei = @(T) p.i0sei; end 
 if not(isa(p.Ds_neg,'function_handle')) p.Ds_neg = @(T) p.Ds_neg; end 
 
-%Default entropy change: normalised with the stoichiometry window of this cell
+% Default entropy change, normalized with the stoichiometry window of this cell
 if ischar(p.dU_dT_neg) || isstring(p.dU_dT_neg)
     s0n = p.s0_neg; s100n = p.s100_neg;
     p.dU_dT_neg = @(x) 0.00192209526443574*((x-s0n)/(s100n-s0n)).^4 + -0.00470201188333028*((x-s0n)/(s100n-s0n)).^3 + 0.00456069824513835*((x-s0n)/(s100n-s0n)).^2 + -0.00209506053870547*((x-s0n)/(s100n-s0n)) + 0.000210893728587236;
@@ -1212,18 +1243,18 @@ if not(isa(p.dU_dT_neg,'function_handle')) p.dU_dT_neg= @(stoich) p.dU_dT_neg*on
 if not(isa(p.dU_dT_pos,'function_handle')) p.dU_dT_pos= @(stoich) p.dU_dT_pos*ones(p.np,1); end
 
 
-p.kappa_eff = @(c,T) p.kappa(c,T).*p.eps_e.^p.brug;     %[S/m] 
+p.kappa_eff = @(c,T) p.kappa(c,T).*p.eps_e.^p.brug;  % Effective electrolyte conductivity [S/m]
 p.nu = @(c,T) 2*p.R*T*p.kappa_eff(c,T)*(p.t_plus-1)/p.F.*(1+p.dlnfdce(c,T)); 
 if nargin(p.De)>1
     p.De_eff = @(c,T) p.De(c,T).*p.eps_e.^p.brug; 
 else
     p.De_eff = @(T) p.De(T).*p.eps_e.^p.brug; 
 end
-%p.Ds_pos=@(T) p.Ds_pos(T);
 
-% p.elec_range specifies the range of the electrodes throughout the cell.
+% Indices of the electrode nodes (negative and positive) within the full grid
 p.elec_range = [linspace(1,p.nn,p.nn) linspace(p.nns+1,p.nx, p.np)];
 
+% Optionally use user-specified maximum solid-phase concentrations (see also below)
 if nargin>3
     if isfield(auxpar,'cs_max_neg')
         p.cs_max_neg = auxpar.cs_max_neg;
@@ -1233,6 +1264,8 @@ if nargin>3
     end
 end
 
+% Stoichiometries of the fresh cell, and the maximum concentrations that follow from
+% the capacity Cbat
 p.s100_neg_fresh = p.s100_neg; p.s0_neg_fresh = p.s0_neg; 
 p.s100_pos_fresh = p.s100_pos; p.s0_pos_fresh = p.s0_pos; 
 
@@ -1241,6 +1274,7 @@ p.sd_pos = p.s0_pos_fresh-p.s100_pos_fresh;
 p.cs_max_neg = p.Cbat/(p.epss_neg*p.delta_neg*p.A_surf*p.F*p.sd_neg); 
 p.cs_max_pos = p.Cbat/(p.epss_pos*p.delta_pos*p.A_surf*p.F*p.sd_pos); 
 
+% Re-apply user-specified maximum concentrations (not used when ageing is enabled)
 if nargin>3 && p.ageing==0
     if isfield(auxpar,'cs_max_neg')
         p.cs_max_neg = auxpar.cs_max_neg;
@@ -1250,12 +1284,15 @@ if nargin>3 && p.ageing==0
     end
 end
 
+% Equilibrium potentials and their derivatives
 [p] = deter_equil(p); 
 
 
+% Open-circuit voltages at 100% and 0% SoC of the fresh cell
 p.OCV_max = p.U_pos(p.s100_pos_fresh)-p.U_neg(p.s100_neg_fresh); 
 p.OCV_min = p.U_pos(p.s0_pos_fresh)-p.U_neg(p.s0_neg_fresh); 
 
+% With ageing, update the capacity and stoichiometry window to the initial aged state
 if p.ageing
     se_init = [p.s100_neg; p.s100_pos; p.s0_neg; p.s0_pos]; 
     if isstruct(init_cond)
@@ -1275,6 +1312,7 @@ end
 
 
 
+% Maximum concentrations per node (cs_bar_max) and per radial grid point (cs_max)
 p.cs_bar_max = [p.cs_max_neg*ones(p.nn,1); p.cs_max_pos*ones(p.np,1)];
 p.cs_max = [p.cs_max_neg*ones(p.nn*p.nrn,1); p.cs_max_pos*ones(p.np*p.nrp,1)];
 
@@ -1282,16 +1320,21 @@ p.cs_max = [p.cs_max_neg*ones(p.nn*p.nrn,1); p.cs_max_pos*ones(p.np*p.nrp,1)];
 end
 
 function p = deter_equil(p)
+% Determine the equilibrium potentials and their derivatives on a uniform
+% stoichiometry grid. If equil_mode = 1, only the EMF is specified, and U_pos is
+% reconstructed from the EMF and U_neg.
 npoints = 1000;
 x = linspace(0,1,npoints); 
-w = linspace(p.s0_neg, p.s100_neg,npoints);                             % negative electrode stoichiometry
-z = linspace(p.s0_pos, p.s100_pos,npoints);                             % positive electrode stoichiometry
+w = linspace(p.s0_neg, p.s100_neg,npoints);  % Negative-electrode stoichiometry grid
+z = linspace(p.s0_pos, p.s100_pos,npoints);  % Positive-electrode stoichiometry grid
 
 if p.equil_mode
     EMF = p.EMF(x); 
     U_neg = p.U_neg(w); 
     U_pos = EMF+U_neg; 
     p.EMF = griddedInterpolant(x,EMF); 
+    % Mean slopes of the EMF and U_neg over the 20-80% range of the grid define the slope
+    % of a linear extension of U_pos over the first 20%.
     x_2080 = x(npoints*0.2+1:npoints*0.8); 
     w_2080 = w(npoints*0.2+1:npoints*0.8); 
 
@@ -1326,6 +1369,7 @@ if p.equil_mode
     p.U_pos = @(z) qinterp1(x',U_pos_full',z); 
     p.U_neg= @(w) qinterp1(x',U_neg_full',w);  
 else
+    % U_neg and U_pos specified directly
     U_neg = p.U_neg(w);
     U_pos = p.U_pos(z);
     EMF = U_pos-U_neg;
@@ -1340,6 +1384,8 @@ if size(U_neg_full,1)>1
     U_neg_full = U_neg_full';
     U_pos_full = U_pos_full';
 end
+% Derivatives with respect to the stoichiometry by finite differences, extrapolated
+% onto the full grid
 dU_neg = (U_neg_full(2:end)-U_neg_full(1:end-1))./(x(2:end)-x(1:end-1)); 
 dU_pos = (U_pos_full(2:end)-U_pos_full(1:end-1))./(x(2:end)-x(1:end-1)); 
 dU_neg_more = interp1(x(2:end)',dU_neg',x,'linear','extrap');
@@ -1352,6 +1398,7 @@ function p = process_param(p,param)
 parnames = {'kappa' 'De' 'dlnfdce' 'Ds_pos' 'butler_volmer' 'solid_phase_diffusion'}; 
 gridnames = {'nn' 'ns' 'np' 'nrn' 'nrp'}; 
 
+% Copy all user-specified parameters (the grid struct is handled separately below)
 f = fieldnames(param);
 for i = 1:length(f)
     if not(strcmp(f{i},'grid'))
@@ -1359,12 +1406,14 @@ for i = 1:length(f)
     end
 end
 
+% Use the EMF-based equilibrium mode if the EMF is given without both U_neg and U_pos
 if isfield(param,'EMF') && not(isfield(param,'EMF') && isfield(param,'U_neg') && isfield(param,'U_pos'))
     p.equil_mode = 1;
 else
     p.equil_mode = 0;
 end
 
+% Simplifications can be specified by name (simp) or as a vector (set_simp)
 if isfield(param,'simp')
     for k = 1:6
         if isfield(param.simp,parnames{k})
@@ -1381,6 +1430,7 @@ if isfield(param,'set_simp')
     end
 end
 
+% Grid sizes can be specified by name (grid) or as a vector (set_grid)
 if isfield(param,'grid')
     for k = 1:5
         if isfield(param.grid,gridnames{k})
@@ -1401,144 +1451,150 @@ end
 
 function p = default_parameters()
 %-------------------------------------------------------------------------%
-%--- Simulation parameters --------------------------------------------%
+%- Simulation parameters -------------------------------------------------%
 %-------------------------------------------------------------------------%
-p.dt = 1;  %step size
+p.dt = 1;  % Time step [s]
 % Number of nodes (spatial discretization)
-p.grid.nn = 10; %across negative electrode
-p.grid.ns = 10; %across seperator
-p.grid.np = 10; %across positive electrode
-p.grid.nrn = 10; %in the radial direction in the negative electrode
-p.grid.nrp = 10; %in the radial direction in the positive electrode
-p.set_grid = [p.grid.nn p.grid.ns p.grid.np p.grid.nrn p.grid.nrp]; %compact specification of grid parameters
+p.grid.nn = 10;  % Across the negative electrode
+p.grid.ns = 10;  % Across the separator
+p.grid.np = 10;  % Across the positive electrode
+p.grid.nrn = 10;  % In the radial direction in the negative electrode
+p.grid.nrp = 10;  % In the radial direction in the positive electrode
+p.set_grid = [p.grid.nn p.grid.ns p.grid.np p.grid.nrn p.grid.nrp];  % Compact specification of the grid parameters
  
-p.tol = 1e-3; %Tolerance for convergence                                                                     
-p.iter_max = 1e2; %Maximum iterations for the Newton's algorithm for solving the algebraic equations
-p.Vmin = 2.4; p.Vmax = 6; %minimum and maximum allowable voltages. If these bounds are exceeded, the simulation stops
-p.verbose = 2; %verbosity of the toolbox. Allowable settings: 0. no verbosity, 1. only indicate starting and ending of simulation with computation time, 2. in addition to 1, also show current and voltage while simulating
+p.tol = 1e-3;  % Convergence tolerance for Newton's method
+p.iter_max = 1e2;  % Maximum number of iterations of Newton's method for solving the algebraic equations
+p.Vmin = 2.4; p.Vmax = 6;  % Minimum and maximum allowable voltages [V]. If these bounds are exceeded, the simulation stops
+% Verbosity of the toolbox. Allowable settings:
+%   0: no output
+%   1: only indicate the start and end of the simulation, with computation time
+%   2: in addition to 1, show current and voltage while simulating
+p.verbose = 2;
 
-p.current_interp = 'linear'; %Interpolation method if input is given as an array. Choose any of the methods specified in the documenation of the MATLAB griddedInterpolant function
-p.current_extrap = 'linear'; %Extrapolation method if input is given as an array. Choose any of the methods specified in the documenation of the MATLAB griddedInterpolant function
+p.current_interp = 'linear';  % Interpolation method if input is given as an array. Choose any of the methods supported by MATLAB's griddedInterpolant
+p.current_extrap = 'linear';  % Extrapolation method if input is given as an array. Choose any of the methods supported by MATLAB's griddedInterpolant
 
-p.fvm_method = 1; %specifies how the face values of the FVM discretization are computed. Possible settings: 1: harmonic mean, 2: linear variation, 3:weighted mean.
-p.thermal_dynamics = 0; % toggles thermal dynamics. Choose 0 for no thermal dynamics.
-p.T_amb = 298.15; %ambient temperature
-p.Closs_init = 0; %initial condition for capacity loss due to side reactions
-p.ageing=0; %toggles ageing. Choose 0 for no ageing
-p.ageingMech.Oxidation = 0;
-p.ageingMech.SEI = 0;
-p.ageingMech.LPL = 0;
-p.ageingMech.LimitedSEI = 0;
-%Specification of simplifications. See Ref 1 for how the simplifications
-%are defined. Note that choosing 0 is not recommended for the 
-%simplifications that can be made on the parameters kappa, De, dlnfdce,
-%Ds_pos, since it negatively impacts computation time, without any 
-%significant difference in model accuracy
-p.simp.kappa = 1; %Choice of simplification for kappa. Choices: 0: no simplification, 1: [S2-I], 2: [S2-II]
-p.simp.De = 1; %Choice of simplification for De. Choices: 0: no simplification, 1: [S2-I], 2: [S2-II]
-p.simp.dlnfdce = 1; %Choice of simplification for dlnfdce. Choices: 0: no simplification, 1: [S2-I], 2: [S2-II]
-p.simp.Ds_pos = 1; %Choice of simplification for Ds_pos. Choices: 0: no simplification, 1: [S2-I], 2: [S2-II]
-p.simp.butler_volmer = 0; %Choice of simplification for the butler-volmer equation. Choices: 0: no simplification, 1: [S1] (linearized Butler-Volmer)
-p.simp.solid_phase_diffusion = 0;
+p.fvm_method = 1;  % Method for computing the face values in the FVM discretization. 1: harmonic mean, 2: linear variation, 3: weighted mean
+p.thermal_dynamics = 0;  % Toggles thermal dynamics (0: off, 1: on)
+p.T_amb = 298.15;  % Ambient temperature [K]
+p.Closs_init = 0;  % Initial condition for the capacity loss due to side reactions [C]
+p.ageing=0;  % Toggles ageing (0: off, 1: on)
+p.ageingMech.Oxidation = 0;  % Cathode oxidation (0: off, 1: on)
+p.ageingMech.SEI = 0;  % SEI formation (0: off, 1: on)
+p.ageingMech.LPL = 0;  % Lithium plating (0: off, 1: on)
+p.ageingMech.LimitedSEI = 0;  % Film-resistance-limited SEI growth (0: off, 1: on)
+% Specification of simplifications. See Ref 1 for how the simplifications
+% are defined. Note that choosing 0 is not recommended for the
+% simplifications on the parameters kappa, De, dlnfdce and Ds_pos, since it
+% increases computation time without a significant difference in model accuracy.
+p.simp.kappa = 1;  % Choice of simplification for kappa. Choices: 0: no simplification, 1: [S2-I], 2: [S2-II]
+p.simp.De = 1;  % Choice of simplification for De. Choices: 0: no simplification, 1: [S2-I], 2: [S2-II]
+p.simp.dlnfdce = 1;  % Choice of simplification for dlnfdce. Choices: 0: no simplification, 1: [S2-I], 2: [S2-II]
+p.simp.Ds_pos = 1;  % Choice of simplification for Ds_pos. Choices: 0: no simplification, 1: [S2-I], 2: [S2-II]
+p.simp.butler_volmer = 0;  % Choice of simplification for the butler-volmer equation. Choices: 0: no simplification, 1: [S1] (linearized Butler-Volmer)
+p.simp.solid_phase_diffusion = 0;  % Choice of simplification for solid-phase diffusion. Choices: 0: no simplification, 1: simplified (reduced-order) model
 
-p.set_simp = [2 2 2 2 1 0]; %compact specification of grid parameters
+p.set_simp = [2 2 2 2 1 0];  % Compact specification of the simplifications, in the order of the p.simp fields above
 %-------------------------------------------------------------------------%
 %- DFN model parameters --------------------------------------------------%
-%- Most of the default parameters have been taken from Torchio et al, 2016%
+%- Most of the default parameters are taken from Torchio et al. (2016). --%
 %-------------------------------------------------------------------------%
 % Physical constants
 p.F = 96487; %Faraday's constant [C/mol]
 p.R = 8.314; %Ideal gas constant [J/mol/K]
 F = p.F; R = p.R; T_amb = p.T_amb; 
-%Lengths
-p.delta_neg = 8.8e-5; %Neg. electrode thickness [m]
-p.delta_pos = 8e-5; %Pos. electrode thickness [m]
-p.delta_sep = 2.5e-5; %Separator thickness [m]           
-p.R_neg = 2e-6; %particle radius in the neg. electrode [m]
-p.R_pos = 2e-6;%particle radius in the pos. electrode [m]
+% Lengths
+p.delta_neg = 8.8e-5;  % Neg. electrode thickness [m]
+p.delta_pos = 8e-5;  % Pos. electrode thickness [m]
+p.delta_sep = 2.5e-5;  % Separator thickness [m]
+p.R_neg = 2e-6;  % Particle radius in the neg. electrode [m]
+p.R_pos = 2e-6;  % Particle radius in the pos. electrode [m]
 
-% Porosity
-p.epse_neg = 0.485; %Electrolyte volume fraction at the neg. electrode [-]
-p.epse_pos = 0.385; %Electrolyte volume fraction at the pos. electrode [-]
-p.epse_sep = 0.724; %Electrolyte volume fraction in the seperator [-]
-p.epss_neg = 0.4824; %Active material volume fraction at the neg. electrode [-]
-p.epss_pos = 0.59; %Active material volume fraction at the pos. electrode [-]              
-p.p_neg = 4; %Bruggeman constant at the neg. electrode [-]
-p.p_pos = 4; %Bruggeman constant at the pos. electrode [-]
-p.p_sep = 4; %Bruggeman constant at the seperator [-]  
+% Volume fractions and Bruggeman constants
+p.epse_neg = 0.485;  % Electrolyte volume fraction at the neg. electrode [-]
+p.epse_pos = 0.385;  % Electrolyte volume fraction at the pos. electrode [-]
+p.epse_sep = 0.724;  % Electrolyte volume fraction in the separator [-]
+p.epss_neg = 0.4824;  % Active material volume fraction at the neg. electrode [-]
+p.epss_pos = 0.59;  % Active material volume fraction at the pos. electrode [-]
+p.p_neg = 4;  % Bruggeman constant at the neg. electrode [-]
+p.p_pos = 4;  % Bruggeman constant at the pos. electrode [-]
+p.p_sep = 4;  % Bruggeman constant at the separator [-]
 
-p.Ds_neg = @(T) 1.0459e-14*exp(-5000/p.R*(1/T-1/T_amb));  %Solid-phase Li diffusion coefficient at the neg. electrode [m^2/s]
-%Ds_pos can be specified either as a scalar or an anonymous function with inputs concentration and temperature
-p.Ds_pos = @(T) 4.6809e-12*exp(-5000/p.R*(1/T-1/T_amb));   %Solid-phase Li diffusion coefficient at the pos. electrode [m^2/s] 
+p.Ds_neg = @(T) 1.0459e-14*exp(-5000/p.R*(1/T-1/T_amb));  % Solid-phase Li diffusion coefficient at the neg. electrode [m^2/s]
+% Ds_neg and Ds_pos can be specified either as a scalar or as an anonymous function with inputs
+% stoichiometry and temperature (or temperature only)
+p.Ds_pos = @(T) 4.6809e-12*exp(-5000/p.R*(1/T-1/T_amb));  % Solid-phase Li diffusion coefficient at the pos. electrode [m^2/s]
 
-p.Rf_neg = 5.5e-3; %SEI film resistance in the negative electrode
-p.Rf_pos = 0; %SEI film resistance in the positive electrode
+p.Rf_neg = 5.5e-3;  % SEI film resistance in the negative electrode [Ohm*m^2]
+p.Rf_pos = 0;  % SEI film resistance in the positive electrode [Ohm*m^2]
 % Transport properties
-p.t_plus = 0.364; %Li+ transference number [-]
+p.t_plus = 0.364;  % Li+ transference number [-]
 
 % Electrode plate area
-p.A_surf = 1; %Electrode plate area [m^2]
-p.R_cc = 0; %Overall current collector resistance
+p.A_surf = 1;  % Electrode plate area [m^2]
+p.R_cc = 0;  % Overall current collector resistance
 
 % Transfer coefficient of surface reaction
-p.alpha_a = 0.5; %Charge transfer coefficent (anodic) [-] Note that the cathodic transfer coefficient alpha_c is automatically computed from alpha_a+alpha_c =1
+p.alpha_a = 0.5;  % Charge transfer coefficient (anodic) [-]. The cathodic coefficient alpha_c is computed automatically from alpha_a+alpha_c = 1
 
 % Reaction rate constants
 % Reaction rates can be specified either as a scalar or an anonymous function with input temperature
-p.k0_neg = @(T) 5.031e-11*F*exp(-5000/R*(1/T-1/T_amb)); %Kinetic constant in the neg. electrode [mol^(-3/2)*m^(-1/2)*s^(-1)] Can be specified either as a scalar or an anonymous function                                                
-p.k0_pos = @(T) 2.334e-11*F*exp(-5000/R*(1/T-1/T_amb)); %Kinetic constant in the pos. electrode [mol^(-3/2)*m^(-1/2)*s^(-1)] Can be specified either as a scalar or an anonymous function
+p.k0_neg = @(T) 5.031e-11*F*exp(-5000/R*(1/T-1/T_amb));  % Kinetic constant in the neg. electrode [mol^(-3/2)*m^(-1/2)*s^(-1)]
+p.k0_pos = @(T) 2.334e-11*F*exp(-5000/R*(1/T-1/T_amb));  % Kinetic constant in the pos. electrode [mol^(-3/2)*m^(-1/2)*s^(-1)]
 
 % Solid-phase conductivity [S/m]
-p.sigma_neg = 100; %in the negative electrode
-p.sigma_pos = 100; %in the positive electrode
+p.sigma_neg = 100;  % In the negative electrode
+p.sigma_pos = 100;  % In the positive electrode
 
 % Stoichiometries [-]
-p.s0_neg = 0.01429; %at 0% SoC in the neg. electrode of a fresh cell
-p.s100_neg = 0.85510; %at 100% SoC in the neg. electrode of a fresh cell
-p.s100_pos = 0.49550; %at 0% SoC in the pos. electrode of a fresh cell
-p.s0_pos = 0.99174; %at 100% SoC in the pos. electrode of a fresh cell
+p.s0_neg = 0.01429;  % At 0% SoC in the neg. electrode of a fresh cell
+p.s100_neg = 0.85510;  % At 100% SoC in the neg. electrode of a fresh cell
+p.s100_pos = 0.49550;  % At 100% SoC in the pos. electrode of a fresh cell
+p.s0_pos = 0.99174;  % At 0% SoC in the pos. electrode of a fresh cell
 
-p.ce0 = 1000; %average electrolyte concentration [mol/m^3]
+p.ce0 = 1000;  % Average electrolyte concentration [mol/m^3]
 
-cs_max_pos = 51554; %Maximum solid-phase concentration at the pos. electrode [mol/m^3] Does not need to be specified. Just to compute Cbat
+cs_max_pos = 51554;  % Maximum solid-phase concentration at the pos. electrode [mol/m^3]. Only used to compute Cbat, so it does not need to be specified
 
-p.Cbat = -(p.s100_pos-p.s0_pos)*p.epss_pos*p.delta_pos*p.A_surf*p.F*cs_max_pos; %Reversible capacity of the battery [C]
+p.Cbat = -(p.s100_pos-p.s0_pos)*p.epss_pos*p.delta_pos*p.A_surf*p.F*cs_max_pos;  % Reversible capacity of the battery [C]
 
-%Transport parameters kappa, dlnfdce, De can be specified either as a 
-%scalar or an anonymous function with inputs concentration and temperature
-p.kappa = @(c,T)(1e-4*c.*((-10.5+0.668*1e-3*c+0.494*1e-6*c.^2) +(0.074  -1.78*1e-5*c -8.86*1e-10*c.^2).*T + (-6.96*1e-5+2.8*1e-8*c).*T.^2).^2); %Electrolyte ionic conductivity [S/m]
-p.dlnfdce = @(c,T) (0.601-0.24*(c/1000).^0.5+0.983.*(1-0.0052*(T-294))*(c/1000).^1.5)*(1-p.t_plus)^-1-1; 
-p.De = @(T) 2.0524e-10*exp((5000/(8.3145))*((1/298)-(1/T))); 
+% Transport parameters kappa, dlnfdce and De can be specified either as a
+% scalar or an anonymous function with inputs concentration and temperature
+p.kappa = @(c,T)(1e-4*c.*((-10.5+0.668*1e-3*c+0.494*1e-6*c.^2) +(0.074  -1.78*1e-5*c -8.86*1e-10*c.^2).*T + (-6.96*1e-5+2.8*1e-8*c).*T.^2).^2);  % Electrolyte ionic conductivity [S/m]
+p.dlnfdce = @(c,T) (0.601-0.24*(c/1000).^0.5+0.983.*(1-0.0052*(T-294))*(c/1000).^1.5)*(1-p.t_plus)^-1-1;  % Derivative of the log activity coefficient with respect to the log concentration [-]
+p.De = @(T) 2.0524e-10*exp((5000/(8.3145))*((1/298)-(1/T)));  % Electrolyte diffusion coefficient [m^2/s]
 
-%Equilbrium potentials
-%Must be anonymous function with input the stoichiometry 
-p.equil_mode=0;
+% Equilibrium potentials
+% Must be anonymous functions with the stoichiometry as input
+p.equil_mode=0;  % Equilibrium mode (set by process_param). 0: U_neg and U_pos specified, 1: EMF specified
+% Positive-electrode equilibrium potential [V]
 p.U_pos = @(theta_p) (-4.656+88.669*theta_p.^2 - 401.119*theta_p.^4 + 342.909*theta_p.^6 - 462.471*theta_p.^8 + 433.434*theta_p.^10)./...
                (-1+18.933*theta_p.^2-79.532*theta_p.^4+37.311*theta_p.^6-73.083*theta_p.^8+95.96*theta_p.^10);
 
+% Negative-electrode equilibrium potential [V]
 p.U_neg = @(theta_n) 0.7222 + 0.1387*theta_n + 0.029*theta_n.^0.5 - 0.0172./theta_n + 0.0019./...
                         theta_n.^1.5 + 0.2808*exp(0.9-15*theta_n)-0.7984*exp(0.4465*theta_n - 0.4108);
 %-------------------------------------------------------------------------%
 %- Lumped thermal model parameters ---------------------------------------%
-%- Most of the default parameters have been taken from Torchio et al, 2016%
+%- Most of the default parameters are taken from Torchio et al. (2016). --%
 %-------------------------------------------------------------------------%
-%Entropy change. 
-%Can be either specified as a scalar value or an anonymous function with 
-%input stoichiometry
+% Entropy change.
+% Can be specified either as a scalar value or an anonymous function with
+% the stoichiometry as input.
 s0_neg = p.s0_neg; s100_neg = p.s100_neg; 
 s0_pos = p.s0_pos; s100_pos = p.s100_pos; 
-%'default': a function of the stoichiometry normalised by the stoichiometry
-%window (s0 to s100) of the simulated cell. This is resolved in
-%fcn_system_vectors, such that it follows the stoichiometries that you specify
-%(or estimate) for the cell.
+% 'default': a function of the stoichiometry normalized by the stoichiometry
+% window (s0 to s100) of the simulated cell. This is resolved in
+% fcn_system_vectors, such that it follows the stoichiometries that you
+% specify (or estimate) for the cell.
 p.dU_dT_neg = 'default';
 p.dU_dT_pos = 'default';
 
-p.m = 0.45; %mass of the cell [kg]
-p.hc = 0.8915; %Convective heat transfer coefficient [W/K]
-p.Cp = 500; % Heat capacity [J/kg/K]
+p.m = 0.45;  % Mass of the cell [kg]
+p.hc = 0.8915;  % Convective heat transfer coefficient [W/K]
+p.Cp = 500;  % Specific heat capacity [J/kg/K]
 
-%Ageing parameters
+% Ageing parameters
 p.i0ox = 7e-42;
 p.i0sei = 0.016;
 p.i0lpl=4e-4;
@@ -1556,7 +1612,7 @@ p.TotCycle=1;
 end
 
 
-%Functions for printing
+% Functions for printing
 function dispstat(TXT,varargin)
 % Prints overwritable message to the command line. If you dont want to keep
 % this message, call dispstat function with option 'keepthis'. If you want to
