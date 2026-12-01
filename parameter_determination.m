@@ -159,24 +159,18 @@ end
 function [par,results] = estimate_parameters(model,y_exp,equil_data,par_names,ranges,est_data,options)
 N_par = length(par_names); %number of defined parameters of the model
 
-%Determine the method that defines how the parameters are determined from
-%beta, see Eq. (20) in [1]. All parameters use linear scaling between their
-%minimum and maximum (method 0), i.e., no logarithmic scaling is used.
-methods = zeros(1,N_par);
-
-par = beta2par(0.5*ones(1,N_par),par_names,ranges,methods);
+par = beta2par(0.5*ones(1,N_par),par_names,ranges);
 %Sensitivity analysis
 if options.sensitivity_analysis
     dispstat(sprintf('Performing the sensitivity analysis...'),'keepthis','timestamp')
 %     options.dfn.T_amb=273.15+est_data{k}.T;
     if length(est_data)>1 
-        results.sensitivity = sensitivity_analysis(model,equil_data,par_names,ranges,methods,est_data{1},options);
+        results.sensitivity = sensitivity_analysis(model,equil_data,par_names,ranges,est_data{1},options);
     else
-        results.sensitivity = sensitivity_analysis(model,equil_data,par_names,ranges,methods,est_data,options);
+        results.sensitivity = sensitivity_analysis(model,equil_data,par_names,ranges,est_data,options);
     end
 end
-%comment out for now.
-options.est_methods=methods;
+
 % Parameter estimation
 if options.parameter_estimation
     dispstat(sprintf('Performing the parameter estimation procedure...'),'keepthis','timestamp')
@@ -188,15 +182,15 @@ if options.parameter_estimation
             n_estimation = options.n_estimation;
         end
         est_par = {results.sensitivity.ranked_parnames{1:n_estimation}};
-        est_methods = results.sensitivity.ranked_methods;
+       
     elseif options.n_estimation
         n_estimation = options.n_estimation;
         est_par = options.est_par(1:n_estimation);
-        est_methods = options.est_methods(1:n_estimation);    
+         
     else
         est_par = options.est_par;
         n_estimation = length(est_par);
-        est_methods = options.est_methods;
+       
     end
     beta_0 = options.beta_0*ones(1,n_estimation); %initial guess for beta
     
@@ -214,14 +208,14 @@ if options.parameter_estimation
         end
         if options.use_input_par_as_init
             for k = 1:n_estimation
-                beta_0(k) = parvar_inv(par.(est_par{k}),ranges.([est_par{k},'_min']),ranges.([est_par{k},'_max']),est_methods(k));
+                beta_0(k) = parvar_inv(par.(est_par{k}),ranges.([est_par{k},'_min']),ranges.([est_par{k},'_max']));
                 beta_0(k) = min(beta_0(k),1);
                 beta_0(k) = max(beta_0(k),0);
             end
         end
     end
     
-    eval_fun = @(beta) evaluate_objective(beta,model,par,y_exp,est_data,equil_data,est_par,est_methods,ranges,options);
+    eval_fun = @(beta) evaluate_objective(beta,model,par,y_exp,est_data,equil_data,est_par,ranges,options);
     
     options_lsqnonlin = optimoptions('lsqnonlin','Display','iter','TolFun',1e-20,'TolX',options.opt_tolX,'UseParallel',true,'MaxFunctionEvaluations',1e6,'MaxIterations',1e6);
     
@@ -229,7 +223,7 @@ if options.parameter_estimation
     [beta_est,fval,~,~,lsqnonlin_output]=lsqnonlin(eval_fun,beta_0,zeros(1,n_estimation),ones(1,n_estimation),options_lsqnonlin);
     est_time = toc(est_time_tic);
     
-    par_est = beta2par(beta_est,est_par,ranges,est_methods);
+    par_est = beta2par(beta_est,est_par,ranges);
     f = fieldnames(par_est);
     for i = 1:length(f)
         par.(f{i}) = par_est.(f{i});
@@ -243,8 +237,8 @@ if options.parameter_estimation
 end
 end
 
-function [F] = evaluate_objective(beta,model,par,y_exp,est_data,equil_data,est_par,est_methods,ranges,options)
-par_est = beta2par(beta,est_par,ranges,est_methods);
+function [F] = evaluate_objective(beta,model,par,y_exp,est_data,equil_data,est_par,ranges,options)
+par_est = beta2par(beta,est_par,ranges);
 f = fieldnames(par_est);
 for i = 1:length(f)
     par.(f{i}) = par_est.(f{i});
@@ -347,23 +341,19 @@ if options.V_objective && options.T_objective
 end
 end
 
-function par = beta2par(beta,par_names,ranges,method)
+function par = beta2par(beta,par_names,ranges)
 for i = 1:length(beta)
-    if method(i)==0
+
         par.(par_names{i}) = (1-beta(i))*ranges.([par_names{i},'_min'])+beta(i)*ranges.([par_names{i},'_max']);
-    else
-        par.(par_names{i}) = 10.^((1-beta(i))*log10(ranges.([par_names{i},'_min']))+beta(i)*log10(ranges.([par_names{i},'_max'])));
-    end
+
 end
 end
 
-function beta = parvar_inv(theta,par_min,par_max,method)
+function beta = parvar_inv(theta,par_min,par_max)
 for i = 1:length(theta)
-    if method(i)==0
+
         beta(i) = (theta(i)-par_min(i))/(par_max(i)-par_min(i));
-    else
-        beta(i) = (log10(theta(i))-log10(par_min(i)))/(log10(par_max(i))-log10(par_min(i)));
-    end
+
 end
 
 end
@@ -443,14 +433,12 @@ end
 
 end
 
-function results_sensitivity = sensitivity_analysis(model,equil_data,par_names,ranges,methods,input_data,options)
+function results_sensitivity = sensitivity_analysis(model,equil_data,par_names,ranges,input_data,options)
 %Assign the nominal parameters
-%Changing the method to loop through the data because we are doing
-%multiobjective. So we want to do sensitivity analysis based on our new
-%methods
+
 N_par = length(par_names);
 beta_nom = options.beta_0*ones(N_par,1); %nominal normalized parameters
-par_nom = beta2par(beta_nom,par_names,ranges,methods); %Determine the model parameter values from the normalized parameters
+par_nom = beta2par(beta_nom,par_names,ranges); %Determine the model parameter values from the normalized parameters
 
 equil = determine_equilibrium_potentials(equil_data,par_nom,options); %determine the equilibrium potential based on the nominal parameters
 if length(input_data)>1
@@ -464,7 +452,7 @@ y_nom = nan_to_zero(model(sens_data,equil,par_nom)); %Obtain the model output wi
         if not(options.sens_perturb_mode==1)
             beta_perm_low = beta_nom;
             beta_perm_low(k) = (0.5-options.sens_perturb);
-            par_perm_low = beta2par(beta_perm_low,par_names,ranges,methods);
+            par_perm_low = beta2par(beta_perm_low,par_names,ranges);
             equil = determine_equilibrium_potentials(equil_data,par_perm_low,options); %determine the equilibrium potential based on the lower permutation of the parameters
             y_perm_low{k} = nan_to_zero(model(sens_data,equil,par_perm_low)); %Obtain the model output with the lower permutation of the parameters
             dydpar_low(k,:) = -(y_perm_low{k}-y_nom)/options.sens_perturb; %Compute the sensitivity of the model output to the parameters based on the difference between the lower permutation of the parameters and the nominal parameters
@@ -474,7 +462,7 @@ y_nom = nan_to_zero(model(sens_data,equil,par_nom)); %Obtain the model output wi
         if not(options.sens_perturb_mode==-1)
             beta_perm_high = beta_nom;
             beta_perm_high(k) = (0.5+options.sens_perturb);
-            par_perm_high = beta2par(beta_perm_high,par_names,ranges,methods);
+            par_perm_high = beta2par(beta_perm_high,par_names,ranges);
             equil = determine_equilibrium_potentials(equil_data,par_perm_high,options); %determine the equilibrium potential based on the higher permutation of the parameters
             y_perm_high{k} = nan_to_zero(model(sens_data,equil,par_perm_high)); %Obtain the model output with the higher permutation of the parameters
             dydpar_high(k,:) = (y_perm_high{k}-y_nom)/options.sens_perturb; %Compute the sensitivity of the model output to the parameters based on the difference between the higher permutation of the parameters and the nominal parameters
@@ -504,7 +492,7 @@ results_sensitivity.Pi_ranked = Pi_ranked;
 results_sensitivity.Pi_init = Pi_init;
 results_sensitivity.sensitivity_magnitude = sensitivity_magnitude;
 results_sensitivity.ranked_parnames = ranked_parnames;
-results_sensitivity.ranked_methods = methods(1:N_par)*P;
+
 
 if options.plot_sensitivity
     N_par_plot = sum(sensitivity_magnitude>0);
