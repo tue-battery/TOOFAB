@@ -1,6 +1,6 @@
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 %
-% V1.5.5 
+% V1.5.6 
 %
 %
 % Simulation of the DFN model
@@ -76,6 +76,15 @@ end
 warning('off','MATLAB:nearlySingularMatrix');
 warning('off','MATLAB:illConditionedMatrix');
 
+% Warn where simplification 2 ignores a dependence of a parameter. static_T lists the
+% temperature-dependent parameters concerned; they are reported only if the cell
+% temperature actually departs from T_amb.
+user_fields = {};
+if nargin>3
+    user_fields = fieldnames(varargin{1});
+end
+static_T = check_static_parameters(p,user_fields);
+
 %% Define variables for simulation
 if nargin>4
     p = fcn_system_vectors(p,init_cond,varargin{1});
@@ -87,7 +96,7 @@ par_or.EMF = p.EMF; par_or.U_pos = p.U_pos_out; par_or.U_neg = p.U_neg_out;
 par_or.dU_pos = p.dU_pos; par_or.dU_neg = p.dU_neg; 
 par_or.cs_max_neg = p.cs_max_neg; par_or.cs_max_pos = p.cs_max_pos; 
 m.dummy = 0; 
-m = fcn_system_matrices(ones(p.nn,1),p,m,p.T_amb);
+m = fcn_system_matrices(p,m,p.T_amb);
 
 % Initial states. Variables suffixed with _prev/_prevt hold the states at the
 % previous time step (k-1).
@@ -243,6 +252,14 @@ while not(end_simulation)
     else
         T_step = p.T_amb;
     end
+    if not(isempty(static_T)) && abs(T_step-p.T_amb)>1
+        if p.verbose>0
+            warning('TOOFAB:staticTemperatureDependence', ['The cell temperature differs from T_amb. Temperature ' ...
+                'dependence ignored for: %s (simplification 2 in set_simp keeps the value at T_amb). ' ...
+                'Use 0 or 1 to follow the temperature.'], strjoin(static_T,', '))
+        end
+        static_T = {};
+    end
     % Temperature-dependent kinetic parameters follow T_step in all modes
     p.k0 = p.k0f(T_step);
     if p.ageing
@@ -250,7 +267,7 @@ while not(end_simulation)
     end
 
     if(not(isequal(dt_prev,p.dt)))
-        m = fcn_system_matrices(cs_prevt,p,m,T_step);
+        m = fcn_system_matrices(p,m,T_step);
     end
 
     m = fcn_system_matrices2(p,m,cs_prevt,ce_prevt,T_step);
@@ -512,23 +529,24 @@ end
 function soc = compute_soc(cs,p)
 % Compute the state of charge from the volume-averaged solid-phase concentration in
 % the negative electrode (trapezoidal integration over the particle radius).
-ri = 1:p.nrn; 
-
 if p.set_simp(6)==1
-    cs_avg_r = cs(1:p.nn); 
+    % Reduced-order solid diffusion: the first nn states are already the volume-averaged
+    % concentrations of the negative-electrode nodes
+    cs_avg = mean(cs(1:p.nn));
 else
-    A_mean = (1/p.nn)*kron(ones(1,p.nn),eye(p.nrn)); 
-    cs_avg_r = A_mean*cs(1:p.nn*p.nrn); 
-end
-cs_f = @(r)interp1([((ri-1)*p.dr_n)],cs_avg_r,r,'linear','extrap'); 
+    ri = 1:p.nrn;
+    A_mean = (1/p.nn)*kron(ones(1,p.nn),eye(p.nrn));
+    cs_avg_r = A_mean*cs(1:p.nn*p.nrn);
+    cs_f = @(r)interp1([((ri-1)*p.dr_n)],cs_avg_r,r,'linear','extrap');
 
-n_int = 100;
-r_neg = linspace(0,p.R_neg,n_int);
-dr_n = r_neg(2)-r_neg(1);
-fx_kp1 = diag(r_neg(2:end).^2)*cs_f(r_neg(2:end))';
-fx_k = diag(r_neg(1:end-1).^2)*cs_f(r_neg(1:end-1))'; 
-cs_avg = sum(3/p.R_neg^3*(fx_kp1+fx_k)/2*dr_n);
-soc = (cs_avg/p.cs_max_neg-p.s0_neg)/(p.s100_neg-p.s0_neg); 
+    n_int = 100;
+    r_neg = linspace(0,p.R_neg,n_int);
+    dr_n = r_neg(2)-r_neg(1);
+    fx_kp1 = diag(r_neg(2:end).^2)*cs_f(r_neg(2:end))';
+    fx_k = diag(r_neg(1:end-1).^2)*cs_f(r_neg(1:end-1))';
+    cs_avg = sum(3/p.R_neg^3*(fx_kp1+fx_k)/2*dr_n);
+end
+soc = (cs_avg/p.cs_max_neg-p.s0_neg)/(p.s100_neg-p.s0_neg);
 end
 
 function [ F_phis,cs,ce,phie,jn,jsei,jlpl,i0,eta,eta2,eta_ox,j_ox,U,p,m,Fac,CeRat,j1] = fcn_F(phis,ce_prevt,cs_prevt,FacLPL,T,i_app,p,m)
@@ -931,13 +949,17 @@ end
 Closs = x_prev(5); 
 end
 
-function [ m ] = fcn_system_matrices(stoichn, p,m,T )
+function [ m ] = fcn_system_matrices(p,m,T)
 %-------------------------------------------------------------------------%
 %- Defines the system matrices that do not change in the time-stepping ---%
 %- loop. The matrices that do change are built in their own functions. ---%
 %-------------------------------------------------------------------------%
+% Stoichiometries in the middle of the windows, used where a stoichiometry-dependent
+% Ds is needed before the states are taken into account
+stoich_mid_neg = (p.s0_neg+p.s100_neg)/2;
+stoich_mid_pos = (p.s0_pos+p.s100_pos)/2;
 if p.set_simp(6)
-    m.Acs_hat = [-eye(p.nnp) zeros(p.nnp); -eye(p.nnp) eye(p.nnp)]; 
+    m.Acs_hat = [-eye(p.nnp) zeros(p.nnp); -eye(p.nnp) eye(p.nnp)];
     m.Acs_hat_inv = inv(m.Acs_hat); 
 else
 Acs_jn = sparse(fcn_Acs_j(p.nrn));
@@ -945,7 +967,7 @@ m.Acs_jp = sparse(fcn_Acs_j(p.nrp));
 if isa(p.Ds_neg,'function_handle') 
 
     if nargin(p.Ds_neg)>1
-        Acs_n = sparse(kron(eye(p.nn),Acs_jn)*diag((1/p.dr_n^2)*p.Ds_neg(stoichn,p.T_amb)*ones(p.nn,1)'*kron(eye(p.nn), ones(1,p.nrn))));
+        Acs_n = sparse(kron(eye(p.nn),Acs_jn)*diag((1/p.dr_n^2)*p.Ds_neg(stoich_mid_neg,p.T_amb)*ones(p.nn,1)'*kron(eye(p.nn), ones(1,p.nrn))));
     else
         Acs_n = sparse(kron(eye(p.nn),Acs_jn)*diag((1/p.dr_n^2)*p.Ds_neg(p.T_amb)*ones(p.nn,1)'*kron(eye(p.nn), ones(1,p.nrn))));
     end
@@ -1005,14 +1027,16 @@ elseif p.set_simp(2)==0
 end
 
 if p.set_simp(4)==2
-    m = Ds_matrices(ones(p.nn,1),ones(p.np,1),p.T_amb,p,m);
+    m = Ds_matrices(stoich_mid_neg*ones(p.nn,1),stoich_mid_pos*ones(p.np,1),p.T_amb,p,m);
 elseif p.set_simp(4)==0
-    m = Ds_matrices(ones(p.nn,1),ones(p.np,1),T,p,m);
+    m = Ds_matrices(stoich_mid_neg*ones(p.nn,1),stoich_mid_pos*ones(p.np,1),T,p,m);
 end
 
 if p.set_simp(1)==2
     m = kappa_matrices(p.ce0,p.T_amb,p,m);
     m = nu_matrices(p.ce0,p.T_amb,p,m);
+    % Temperature at which the static diffusion-potential matrix was last built
+    m.nu_T = p.T_amb;
 elseif p.set_simp(1)==0
     m = kappa_matrices(p.ce0,T,p,m);
     m = nu_matrices(p.ce0,T,p,m);
@@ -1038,7 +1062,12 @@ if p.set_simp(1)==1
     m = kappa_matrices(ce_prevt,T,p,m); 
     m = nu_matrices(ce_prevt,T,p,m); 
 elseif p.set_simp(3)==1 && not(p.set_simp(1)==0)
-    m = nu_matrices(ce_prevt,T,p,m); 
+    m = nu_matrices(ce_prevt,T,p,m);
+elseif p.set_simp(1)==2 && p.set_simp(3)==2 && T~=m.nu_T
+    % kappa and dlnfdce are static, but the diffusion-potential coefficient nu is
+    % also explicitly proportional to the temperature
+    m = nu_matrices(p.ce0,T,p,m);
+    m.nu_T = T;
 end
 
 if p.set_simp(4)==1 || p.set_simp(4)==2 || p.set_simp(4)==0
@@ -1072,11 +1101,18 @@ end
 
 function m = Ds_matrices(stoichn,stoichp,T,p,m)
     if p.set_simp(6)
-        if nargin(p.Ds_neg)>1&&nargin(p.Ds_pos)>1
-            p.Ds = [p.Ds_neg(stoichn,T)*ones(p.nn,1); ones(p.np,1).*p.Ds_pos(stoichp,T)]; 
+        % Ds_neg and Ds_pos may each depend on T only, or on stoichiometry and T
+        if nargin(p.Ds_neg)>1
+            Ds_n = p.Ds_neg(stoichn,T);
         else
-            p.Ds = [p.Ds_neg(T)*ones(p.nn,1); ones(p.np,1).*p.Ds_pos(T)]; 
+            Ds_n = p.Ds_neg(T);
         end
+        if nargin(p.Ds_pos)>1
+            Ds_p = p.Ds_pos(stoichp,T);
+        else
+            Ds_p = p.Ds_pos(T);
+        end
+        p.Ds = [ones(p.nn,1).*Ds_n; ones(p.np,1).*Ds_p];
         m.Bcs_hat = [-diag(3*p.dt./p.Rs); diag(p.Rs./(5*p.Ds))]; 
     else
         %The negative electrode block is built in fcn_system_matrices at T_amb.
@@ -1208,27 +1244,50 @@ p.a_s_neg = 3*p.epss_neg/p.R_neg;  % Specific interfacial surface area at the ne
 p.a_s_pos = 3*p.epss_pos/p.R_pos;  % Specific interfacial surface area at the pos. electrode [1/m]
 p.a_s = [p.a_s_neg*ones(p.nn,1); p.a_s_pos*ones(p.np,1)];
 
-parnames = {'kappa' 'dlnfdce' 'Ds_pos'}; 
+parnames = {'kappa' 'dlnfdce' 'Ds_pos'};
+% Positions of these parameters in set_simp, which is ordered as
+% [kappa De dlnfdce Ds_pos butler_volmer solid_phase_diffusion]
+simp_idx = [1 3 4];
 
+% A parameter that is a number, or has simplification 2, is replaced by a constant
 for i = 1:length(parnames)
-    if not(isa(p.(parnames{i}),'function_handle')) || p.set_simp(i)==2
-        if isa(p.(parnames{i}),'function_handle')
-            if nargin(p.(parnames{i}))>1
-                 p.(parnames{i}) = p.(parnames{i})(p.ce0,p.T_amb); 
+    name = parnames{i};
+    if not(isa(p.(name),'function_handle')) || p.set_simp(simp_idx(i))==2
+        value = p.(name);
+        if isa(value,'function_handle')
+            if nargin(value)>1
+                % The first input is a concentration, except for Ds_pos, where it is
+                % a stoichiometry
+                if strcmp(name,'Ds_pos')
+                    value = value((p.s0_pos+p.s100_pos)/2,p.T_amb);
+                else
+                    value = value(p.ce0,p.T_amb);
+                end
             else
-                   
-                 p.(parnames{i}) = p.(parnames{i})(p.T_amb); 
-            
+                value = value(p.T_amb);
             end
         end
-        p.(parnames{i}) = @(c,T) p.(parnames{i}); 
-        p.set_simp(i) = 2; 
-        
+        p.(name) = @(c,T) value;
+        % A constant kappa or dlnfdce needs no updating. The flag of Ds_pos is left as
+        % specified, because it also determines how Ds_neg is treated
+        if not(strcmp(name,'Ds_pos'))
+            p.set_simp(simp_idx(i)) = 2;
+        end
+    elseif nargin(p.(name))==1 && not(strcmp(name,'Ds_pos'))
+        % A function with one input is a function of temperature; kappa and dlnfdce
+        % are evaluated with two inputs further on
+        function_of_T = p.(name);
+        p.(name) = @(c,T) function_of_T(T);
     end
 end
 if not(isa(p.De,'function_handle')) p.De = @(T) p.De; end 
 if not(isa(p.i0sei,'function_handle')) p.i0sei = @(T) p.i0sei; end 
-if not(isa(p.Ds_neg,'function_handle')) p.Ds_neg = @(T) p.Ds_neg; end 
+if not(isa(p.Ds_neg,'function_handle')) p.Ds_neg = @(T) p.Ds_neg; end
+% A static, stoichiometry-dependent Ds_neg is evaluated in the middle of the window
+if p.set_simp(4)==2 && nargin(p.Ds_neg)>1
+    value_Ds_neg = p.Ds_neg((p.s0_neg+p.s100_neg)/2,p.T_amb);
+    p.Ds_neg = @(T) value_Ds_neg;
+end
 
 % Default entropy change, normalized with the stoichiometry window of this cell
 if ischar(p.dU_dT_neg) || isstring(p.dU_dT_neg)
@@ -1317,6 +1376,53 @@ p.cs_bar_max = [p.cs_max_neg*ones(p.nn,1); p.cs_max_pos*ones(p.np,1)];
 p.cs_max = [p.cs_max_neg*ones(p.nn*p.nrn,1); p.cs_max_pos*ones(p.np*p.nrp,1)];
 
 
+end
+
+function static_T = check_static_parameters(p,user_fields)
+% For each parameter that simplification 2 keeps constant, determine numerically
+% whether it depends on concentration (electrolyte parameters) or stoichiometry (Ds),
+% and on temperature. A function with two inputs is f(c,T), or f(stoich,T) for Ds; a
+% function with one input is f(T). An ignored concentration or stoichiometry dependence
+% is reported here, for user-specified parameters only (the default kappa and dlnfdce
+% depend on concentration, and are static by default on purpose). The names of the
+% temperature-dependent parameters are returned.
+names = {'kappa' 'De' 'dlnfdce' 'Ds_pos' 'Ds_neg'};
+simp_idx = [1 2 3 4 4];  % Ds_neg shares the setting of Ds_pos
+static_T = {};
+static_c = {};
+for i = 1:length(names)
+    f = p.(names{i});
+    if p.set_simp(simp_idx(i))~=2 || not(isa(f,'function_handle'))
+        continue
+    end
+    switch names{i}
+        case 'Ds_pos'
+            points = linspace(p.s0_pos,p.s100_pos,5);
+        case 'Ds_neg'
+            points = linspace(p.s0_neg,p.s100_neg,5);
+        otherwise
+            points = p.ce0*[0.5 1 1.5];
+    end
+    if nargin(f)>1
+        at_T_amb = arrayfun(@(x) f(x,p.T_amb),points);
+        warmer = arrayfun(@(x) f(x,p.T_amb+20),points);
+    else
+        at_T_amb = f(p.T_amb);
+        warmer = f(p.T_amb+20);
+    end
+    tolerance = 1e-8*max(abs(at_T_amb));
+    if max(at_T_amb)-min(at_T_amb)>tolerance && any(strcmp(names{i},user_fields))
+        static_c{end+1} = names{i};
+    end
+    if max(abs(warmer-at_T_amb))>tolerance
+        static_T{end+1} = names{i};
+    end
+end
+if not(isempty(static_c)) && p.verbose>0
+    warning('TOOFAB:staticConcentrationDependence', ['%s: dependence on concentration or stoichiometry ignored ' ...
+        '(simplification 2 in set_simp keeps a constant value, taken at ce0, or for Ds in the middle of the ' ...
+        'stoichiometry window). Use 0 or 1 to keep the dependence.'], strjoin(static_c,', '))
+end
 end
 
 function p = deter_equil(p)
@@ -1487,11 +1593,11 @@ p.ageingMech.LimitedSEI = 0;  % Film-resistance-limited SEI growth (0: off, 1: o
 % are defined. Note that choosing 0 is not recommended for the
 % simplifications on the parameters kappa, De, dlnfdce and Ds_pos, since it
 % increases computation time without a significant difference in model accuracy.
-p.simp.kappa = 1;  % Choice of simplification for kappa. Choices: 0: no simplification, 1: [S2-I], 2: [S2-II]
-p.simp.De = 1;  % Choice of simplification for De. Choices: 0: no simplification, 1: [S2-I], 2: [S2-II]
-p.simp.dlnfdce = 1;  % Choice of simplification for dlnfdce. Choices: 0: no simplification, 1: [S2-I], 2: [S2-II]
-p.simp.Ds_pos = 1;  % Choice of simplification for Ds_pos. Choices: 0: no simplification, 1: [S2-I], 2: [S2-II]
-p.simp.butler_volmer = 0;  % Choice of simplification for the butler-volmer equation. Choices: 0: no simplification, 1: [S1] (linearized Butler-Volmer)
+p.simp.kappa = 2;  % Choice of simplification for kappa. Choices: 0: no simplification, 1: [S2-I], 2: [S2-II]
+p.simp.De = 2;  % Choice of simplification for De. Choices: 0: no simplification, 1: [S2-I], 2: [S2-II]
+p.simp.dlnfdce = 2;  % Choice of simplification for dlnfdce. Choices: 0: no simplification, 1: [S2-I], 2: [S2-II]
+p.simp.Ds_pos = 2;  % Choice of simplification for Ds_pos. Choices: 0: no simplification, 1: [S2-I], 2: [S2-II]
+p.simp.butler_volmer = 1;  % Choice of simplification for the butler-volmer equation. Choices: 0: no simplification, 1: [S1] (linearized Butler-Volmer)
 p.simp.solid_phase_diffusion = 0;  % Choice of simplification for solid-phase diffusion. Choices: 0: no simplification, 1: simplified (reduced-order) model
 
 p.set_simp = [2 2 2 2 1 0];  % Compact specification of the simplifications, in the order of the p.simp fields above
@@ -1522,7 +1628,7 @@ p.p_sep = 4;  % Bruggeman constant at the separator [-]
 
 p.Ds_neg = @(T) 1.0459e-14*exp(-5000/p.R*(1/T-1/T_amb));  % Solid-phase Li diffusion coefficient at the neg. electrode [m^2/s]
 % Ds_neg and Ds_pos can be specified either as a scalar or as an anonymous function with inputs
-% stoichiometry and temperature (or temperature only)
+% stoichiometry (cs/cs_max, between 0 and 1) and temperature, or temperature only
 p.Ds_pos = @(T) 4.6809e-12*exp(-5000/p.R*(1/T-1/T_amb));  % Solid-phase Li diffusion coefficient at the pos. electrode [m^2/s]
 
 p.Rf_neg = 5.5e-3;  % SEI film resistance in the negative electrode [Ohm*m^2]
@@ -1559,7 +1665,8 @@ cs_max_pos = 51554;  % Maximum solid-phase concentration at the pos. electrode [
 p.Cbat = -(p.s100_pos-p.s0_pos)*p.epss_pos*p.delta_pos*p.A_surf*p.F*cs_max_pos;  % Reversible capacity of the battery [C]
 
 % Transport parameters kappa, dlnfdce and De can be specified either as a
-% scalar or an anonymous function with inputs concentration and temperature
+% scalar or an anonymous function with inputs concentration [mol/m^3] and
+% temperature, or temperature only
 p.kappa = @(c,T)(1e-4*c.*((-10.5+0.668*1e-3*c+0.494*1e-6*c.^2) +(0.074  -1.78*1e-5*c -8.86*1e-10*c.^2).*T + (-6.96*1e-5+2.8*1e-8*c).*T.^2).^2);  % Electrolyte ionic conductivity [S/m]
 p.dlnfdce = @(c,T) (0.601-0.24*(c/1000).^0.5+0.983.*(1-0.0052*(T-294))*(c/1000).^1.5)*(1-p.t_plus)^-1-1;  % Derivative of the log activity coefficient with respect to the log concentration [-]
 p.De = @(T) 2.0524e-10*exp((5000/(8.3145))*((1/298)-(1/T)));  % Electrolyte diffusion coefficient [m^2/s]
